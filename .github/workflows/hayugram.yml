@@ -1,0 +1,93 @@
+name: Build Hayugram APK
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android tools
+        run: sdkmanager "platforms;android-33" "build-tools;33.0.1" "ndk;21.4.7075529" "cmake;3.10.2.4988404"
+
+      - name: Rename to Hayugram and add missing classes
+        run: |
+          sed -i 's|>AyuGram</string>|>Hayugram</string>|' TMessagesProj/src/main/res/values/extera.xml
+          sed -i 's|"ayuGram-|"Hayugram-|' TMessagesProj/build.gradle
+          # build only for arm64 (modern phones), much faster
+          sed -i 's|ndk.abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"|ndk.abiFilters "arm64-v8a"|' TMessagesProj/build.gradle
+          sed -i 's|9: .universal.|9: "arm64"|' TMessagesProj/build.gradle
+
+          DIR=TMessagesProj/src/main/java/com/radolyn/ayugram/proprietary
+          mkdir -p "$DIR"
+          cat > "$DIR/AyuHistoryHook.java" <<'JAVA'
+          package com.radolyn.ayugram.proprietary;
+
+          import android.util.Pair;
+          import org.telegram.messenger.MessageObject;
+          import java.util.List;
+
+          public class AyuHistoryHook {
+              public static Pair<Integer, Integer> getMinAndMaxIds(List<MessageObject> messages) {
+                  int min = Integer.MAX_VALUE;
+                  int max = Integer.MIN_VALUE;
+                  for (MessageObject m : messages) {
+                      min = Math.min(min, m.getId());
+                      max = Math.max(max, m.getId());
+                  }
+                  return new Pair<>(min, max);
+              }
+
+              public static void doHook(Object... args) {
+              }
+          }
+          JAVA
+          cat > "$DIR/AyuMessageUtils.java" <<'JAVA'
+          package com.radolyn.ayugram.proprietary;
+
+          public class AyuMessageUtils {
+              public static void map(Object... args) {
+              }
+
+              public static void mapMedia(Object... args) {
+              }
+          }
+          JAVA
+
+      - name: Create keys
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_HASH: ${{ secrets.APP_HASH }}
+        run: |
+          test -n "$APP_ID" && test -n "$APP_HASH" || { echo "Add APP_ID and APP_HASH secrets"; exit 1; }
+          PASS=$(openssl rand -hex 16)
+          rm -f TMessagesProj/config/extera.jks
+          keytool -genkeypair -keystore TMessagesProj/config/extera.jks -storepass "$PASS" -keypass "$PASS" \
+            -alias hayugram -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Hayugram"
+          cat > API_KEYS <<KEYS
+          APP_ID = $APP_ID
+          APP_HASH = "$APP_HASH"
+          MAPS_V2_API = none
+          SIGNING_KEY_PASSWORD = $PASS
+          SIGNING_KEY_ALIAS = hayugram
+          SIGNING_KEY_STORE_PASSWORD = $PASS
+          KEYS
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleAfatRelease --no-configuration-cache --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hayugram-APK
+          path: TMessagesProj/build/outputs/apk/afat/release/*.apk

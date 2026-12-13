@@ -66,6 +66,268 @@ jobs:
           }
           JAVA
 
+      - name: Add AI chat
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_BASE_URL: ${{ secrets.AI_BASE_URL }}
+          AI_MODEL: ${{ secrets.AI_MODEL }}
+        run: |
+          DIR=TMessagesProj/src/main/java/com/radolyn/ayugram/hayu
+          mkdir -p "$DIR"
+          : "${AI_BASE_URL:=https://generativelanguage.googleapis.com/v1beta/openai}"
+          : "${AI_MODEL:=gemini-2.5-flash}"
+          cat > "$DIR/HayuAiConfig.java" <<JAVA
+          package com.radolyn.ayugram.hayu;
+
+          public class HayuAiConfig {
+              public static final String API_KEY = "${AI_API_KEY}";
+              public static final String BASE_URL = "${AI_BASE_URL}";
+              public static final String MODEL = "${AI_MODEL}";
+          }
+          JAVA
+          cat > "$DIR/HayuAiActivity.java" <<'JAVA'
+          package com.radolyn.ayugram.hayu;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          public class HayuAiActivity extends Activity {
+              private LinearLayout list;
+              private ScrollView scroll;
+              private EditText input;
+              private Button send;
+              private final JSONArray history = new JSONArray();
+              private boolean busy;
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.parseColor("#0F1115"));
+
+                  TextView title = new TextView(this);
+                  title.setText("Hayugram AI");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(20);
+                  title.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  title.setBackgroundColor(Color.parseColor("#1B1E26"));
+                  root.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  scroll = new ScrollView(this);
+                  list = new LinearLayout(this);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  list.setPadding(dp(10), dp(10), dp(10), dp(10));
+                  scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+                  bar.setPadding(dp(8), dp(6), dp(8), dp(6));
+                  bar.setBackgroundColor(Color.parseColor("#1B1E26"));
+
+                  input = new EditText(this);
+                  input.setHint("Сообщение");
+                  input.setHintTextColor(Color.GRAY);
+                  input.setTextColor(Color.WHITE);
+                  input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                  input.setMaxLines(5);
+                  bar.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  send = new Button(this);
+                  send.setText("Отправить");
+                  send.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onSend();
+                      }
+                  });
+                  bar.addView(send, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(root);
+
+                  if (HayuAiConfig.API_KEY.isEmpty()) {
+                      addBubble("Ключ ИИ не задан при сборке. Добавьте секрет AI_API_KEY в настройках GitHub и пересоберите приложение.", false);
+                  } else {
+                      addBubble("Привет! Я ИИ-помощник Hayugram. О чём поговорим?", false);
+                  }
+              }
+
+              private TextView addBubble(String text, boolean mine) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(16);
+                  t.setTextIsSelectable(true);
+                  t.setTextColor(Color.WHITE);
+                  t.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setCornerRadius(dp(14));
+                  bg.setColor(Color.parseColor(mine ? "#6E4BD8" : "#272B35"));
+                  t.setBackground(bg);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.gravity = mine ? Gravity.END : Gravity.START;
+                  lp.setMargins(mine ? dp(48) : 0, dp(4), mine ? 0 : dp(48), dp(4));
+                  list.addView(t, lp);
+                  scrollDown();
+                  return t;
+              }
+
+              private void scrollDown() {
+                  scroll.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          scroll.fullScroll(View.FOCUS_DOWN);
+                      }
+                  });
+              }
+
+              private void onSend() {
+                  final String text = input.getText().toString().trim();
+                  if (text.isEmpty() || busy) {
+                      return;
+                  }
+                  input.setText("");
+                  addBubble(text, true);
+                  if (HayuAiConfig.API_KEY.isEmpty()) {
+                      addBubble("Ключ ИИ не задан.", false);
+                      return;
+                  }
+                  busy = true;
+                  send.setEnabled(false);
+                  final TextView pending = addBubble("Думаю…", false);
+                  try {
+                      history.put(new JSONObject().put("role", "user").put("content", text));
+                  } catch (Exception ignored) {
+                  }
+
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String result;
+                          boolean ok = true;
+                          try {
+                              result = ask();
+                              history.put(new JSONObject().put("role", "assistant").put("content", result));
+                          } catch (Exception e) {
+                              ok = false;
+                              result = "Ошибка: " + e.getMessage();
+                              if (history.length() > 0) {
+                                  history.remove(history.length() - 1);
+                              }
+                          }
+                          final String shown = result;
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  pending.setText(shown);
+                                  busy = false;
+                                  send.setEnabled(true);
+                                  scrollDown();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private String ask() throws Exception {
+                  JSONArray msgs = new JSONArray();
+                  msgs.put(new JSONObject().put("role", "system").put("content", "Ты дружелюбный ИИ-помощник внутри мессенджера Hayugram. Отвечай кратко и на языке пользователя."));
+                  for (int i = 0; i < history.length(); i++) {
+                      msgs.put(history.get(i));
+                  }
+                  JSONObject body = new JSONObject();
+                  body.put("model", HayuAiConfig.MODEL);
+                  body.put("messages", msgs);
+
+                  String base = HayuAiConfig.BASE_URL;
+                  while (base.endsWith("/")) {
+                      base = base.substring(0, base.length() - 1);
+                  }
+                  HttpURLConnection c = (HttpURLConnection) new URL(base + "/chat/completions").openConnection();
+                  try {
+                      c.setRequestMethod("POST");
+                      c.setConnectTimeout(20000);
+                      c.setReadTimeout(90000);
+                      c.setRequestProperty("Content-Type", "application/json");
+                      c.setRequestProperty("Authorization", "Bearer " + HayuAiConfig.API_KEY);
+                      c.setDoOutput(true);
+                      c.getOutputStream().write(body.toString().getBytes(StandardCharsets.UTF_8));
+
+                      int code = c.getResponseCode();
+                      InputStream is = code < 400 ? c.getInputStream() : c.getErrorStream();
+                      String resp = readAll(is);
+                      if (code >= 400) {
+                          throw new IOException("HTTP " + code + ": " + (resp.length() > 300 ? resp.substring(0, 300) : resp));
+                      }
+                      return new JSONObject(resp).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              private static String readAll(InputStream is) throws IOException {
+                  if (is == null) {
+                      return "";
+                  }
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[4096];
+                  int n;
+                  while ((n = is.read(buf)) > 0) {
+                      out.write(buf, 0, n);
+                  }
+                  return new String(out.toByteArray(), StandardCharsets.UTF_8);
+              }
+          }
+          JAVA
+          # register the screen; it gets its own "Hayugram AI" icon on the home screen
+          python3 - <<'PY'
+          p = "TMessagesProj/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          act = """
+              <activity
+                  android:name="com.radolyn.ayugram.hayu.HayuAiActivity"
+                  android:exported="true"
+                  android:label="Hayugram AI"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:windowSoftInputMode="adjustResize">
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent-filter>
+              </activity>
+          """
+          assert s.count("</application>") == 1
+          open(p, "w", encoding="utf-8").write(s.replace("</application>", act + "</application>"))
+          PY
+
       - name: Create keys
         env:
           APP_ID: ${{ secrets.APP_ID }}

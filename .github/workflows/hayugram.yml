@@ -24,6 +24,8 @@ jobs:
         run: |
           sed -i 's|>AyuGram</string>|>Hayugram</string>|' TMessagesProj/src/main/res/values/extera.xml
           sed -i 's|"ayuGram-|"Hayugram-|' TMessagesProj/build.gradle
+          # own app id, so it installs next to the original AyuGram
+          sed -i 's|com\.radolyn\.ayugram|app.hayugram.messenger|g' gradle.properties TMessagesProj/google-services.json
           # build only for arm64 (modern phones), much faster
           sed -i 's|ndk.abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"|ndk.abiFilters "arm64-v8a"|' TMessagesProj/build.gradle
           sed -i 's|9: .universal.|9: "arm64"|' TMessagesProj/build.gradle
@@ -92,3 +94,11 @@ jobs:
         with:
           name: Hayugram-APK
           path: TMessagesProj/build/outputs/apk/afat/release/*.apk
+
+      - name: Check APK
+        run: |
+          BT="$ANDROID_HOME/build-tools/33.0.1"
+          APK=$(ls TMessagesProj/build/outputs/apk/afat/release/*.apk)
+          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/zipalign" -c 4 "$APK" && echo "zipalign OK"
+          "$BT/aapt" dump badging "$APK" | grep -E "package:|sdkVersion|native-code|application-label:"

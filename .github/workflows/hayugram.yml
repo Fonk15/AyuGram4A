@@ -5,6 +5,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -328,39 +330,120 @@ jobs:
           open(p, "w", encoding="utf-8").write(s.replace("</application>", act + "</application>"))
           PY
 
-      - name: Create keys
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_HASH: ${{ secrets.APP_HASH }}
+      - name: Add updater
         run: |
-          test -n "$APP_ID" && test -n "$APP_HASH" || { echo "Add APP_ID and APP_HASH secrets"; exit 1; }
-          PASS=$(openssl rand -hex 16)
-          rm -f TMessagesProj/config/extera.jks
-          keytool -genkeypair -keystore TMessagesProj/config/extera.jks -storepass "$PASS" -keypass "$PASS" \
-            -alias hayugram -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Hayugram"
-          cat > API_KEYS <<KEYS
-          APP_ID = $APP_ID
-          APP_HASH = "$APP_HASH"
-          MAPS_V2_API = none
-          SIGNING_KEY_PASSWORD = $PASS
-          SIGNING_KEY_ALIAS = hayugram
-          SIGNING_KEY_STORE_PASSWORD = $PASS
-          KEYS
+          DIR=TMessagesProj/src/main/java/com/radolyn/ayugram/hayu
+          mkdir -p "$DIR"
+          # every build gets a higher version, so Android accepts it as an update
+          sed -i "s|^APP_VERSION_CODE=.*|APP_VERSION_CODE=$((3362 + ${{ github.run_number }}))|" gradle.properties
+          cat > "$DIR/HayuUpdateConfig.java" <<JAVA
+          package com.radolyn.ayugram.hayu;
 
-      - name: Build
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleAfatRelease --no-configuration-cache --stacktrace
+          public class HayuUpdateConfig {
+              public static final int BUILD_NUMBER = ${{ github.run_number }};
+              public static final String REPO = "${{ github.repository }}";
+          }
+          JAVA
+          cat > "$DIR/HayuUpdateActivity.java" <<'JAVA'
+          package com.radolyn.ayugram.hayu;
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Hayugram-APK
-          path: TMessagesProj/build/outputs/apk/afat/release/*.apk
+          import android.app.Activity;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.PackageInstaller;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
 
-      - name: Check APK
-        run: |
-          BT="$ANDROID_HOME/build-tools/33.0.1"
-          APK=$(ls TMessagesProj/build/outputs/apk/afat/release/*.apk)
-          "$BT/apksigner" verify --verbose "$APK"
-          "$BT/zipalign" -c 4 "$APK" && echo "zipalign OK"
-          "$BT/aapt" dump badging "$APK" | grep -E "package:|sdkVersion|native-code|application-label:"
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          public class HayuUpdateActivity extends Activity {
+              private static final String ACTION = "app.hayugram.messenger.INSTALL_STATUS";
+
+              private TextView status;
+              private Button check;
+              private Button install;
+              private String apkUrl;
+              private long apkSize;
+              private boolean busy;
+
+              private final BroadcastReceiver receiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      int st = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1);
+                      if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                          Intent confirm = (Intent) intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                          if (confirm != null) {
+                              startActivity(confirm);
+                          }
+                      } else if (st == PackageInstaller.STATUS_SUCCESS) {
+                          setStatus("Обновление установлено.");
+                      } else {
+                          setStatus("Не удалось установить: " + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+                          busy = false;
+                          install.setEnabled(true);
+                      }
+                  }
+              };
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.parseColor("#0F1115"));
+                  root.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+                  TextView title = new TextView(this);
+                  title.setText("Обновление Hayugram");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(20);
+                  root.addView(title);
+
+                  status = new TextView(this);
+                  status.setTextColor(Color.LTGRAY);
+                  status.setTextSize(16);
+                  status.setPadding(0, dp(16), 0, dp(16));
+                  status.setText("Установлена сборка № " + HayuUpdateConfig.BUILD_NUMBER);
+                  root.addView(status);
+
+                  check = new Button(this);
+                  check.setText("Проверить обновление");
+                  check.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onCheck();
+                      }
+                  });
+                  root.addView(check, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  install = new Button(this);
+                  install.setText("Скачать и установить");
+                  install.setEnabled(false);
+                  install.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onInstall();
+                      }
+                  });
+                  root.addView(install, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONT

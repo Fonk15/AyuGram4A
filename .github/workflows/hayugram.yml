@@ -367,6 +367,7 @@ jobs:
           import org.json.JSONObject;
 
           import java.io.InputStream;
+          import java.io.InputStreamReader;
           import java.io.OutputStream;
           import java.net.HttpURLConnection;
           import java.net.URL;
@@ -446,4 +447,4 @@ jobs:
                           onInstall();
                       }
                   });
-                  root.addView(install, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONT
+                  root.addView(install, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MA

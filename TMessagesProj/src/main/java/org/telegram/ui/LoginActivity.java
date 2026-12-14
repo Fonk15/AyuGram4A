@@ -1770,6 +1770,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         private ImageView chevronRight;
         private CheckBoxCell syncContactsBox;
         private CheckBoxCell testBackendCheckBox;
+        private TextView continueButton;
+        private TextView testAccountButton;
+        private boolean testAccountPending;
 
         @CountryState
         private int countryState = COUNTRY_STATE_NOT_SET_OR_VALID;
@@ -2266,6 +2269,39 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                     }
                 });
             }
+            if (activityMode == MODE_LOGIN) {
+                if (testBackendCheckBox != null) {
+                    testBackendCheckBox.setVisibility(GONE);
+                }
+
+                continueButton = createLoginButton(context, "Продолжить");
+                addView(continueButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 16, 16, 16, 0));
+                continueButton.setOnClickListener(v -> {
+                    if (testAccountPending) {
+                        return;
+                    }
+                    autoTestAccount = false;
+                    onNextPressed(null);
+                });
+
+                testAccountButton = createLoginButton(context, "Тестовый аккаунт без номера");
+                addView(testAccountButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 16, 8, 16, 0));
+                testAccountButton.setOnClickListener(v -> {
+                    if (getParentActivity() == null || testAccountPending || nextPressed) {
+                        return;
+                    }
+                    testAccountPending = true;
+                    autoTestAccount = true;
+                    testBackend = true;
+                    if (!getConnectionsManager().isTestBackend()) {
+                        getConnectionsManager().switchBackend(false);
+                    }
+                    loadCountries();
+                    postDelayed(this::startTestAccount, 1000);
+                });
+                updateLoginButtons();
+                bottomMargin -= 120;
+            }
             if (bottomMargin > 0 && !AndroidUtilities.isSmallScreen()) {
                 Space bottomSpacer = new Space(context);
                 bottomSpacer.setMinimumHeight(AndroidUtilities.dp(bottomMargin));
@@ -2476,6 +2512,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
 
             phoneOutlineView.updateColor();
             countryOutlineView.updateColor();
+            updateLoginButtons();
         }
 
         @Override
@@ -2627,7 +2664,29 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
 
         }
 
+        private TextView createLoginButton(Context context, String text) {
+            TextView button = new TextView(context);
+            button.setText(text);
+            button.setGravity(Gravity.CENTER);
+            button.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+            button.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM));
+            return button;
+        }
+
+        private void updateLoginButtons() {
+            for (TextView button : new TextView[]{continueButton, testAccountButton}) {
+                if (button == null) {
+                    continue;
+                }
+                button.setTextColor(Theme.getColor(Theme.key_featuredStickers_buttonText));
+                button.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8),
+                        Theme.getColor(Theme.key_featuredStickers_addButton),
+                        Theme.getColor(Theme.key_featuredStickers_addButtonPressed)));
+            }
+        }
+
         private void startTestAccount() {
+            testAccountPending = false;
             if (getParentActivity() == null || !autoTestAccount || nextPressed) {
                 return;
             }
@@ -2830,6 +2889,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             }
             String phone = PhoneFormat.stripExceptNumbers("" + codeField.getText() + phoneField.getText());
             if (activityMode == MODE_LOGIN) {
+                if (!"999".equals(codeField.getText().toString())) {
+                    testBackend = false;
+                }
                 if (!testBackend && "999".equals(codeField.getText().toString())) {
                     testBackend = true;
                     if (testBackendCheckBox != null) {

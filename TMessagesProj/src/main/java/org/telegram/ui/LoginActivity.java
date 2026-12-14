@@ -279,7 +279,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     private boolean newAccount;
     private boolean syncContacts = false;
     private boolean testBackend = false;
-    private boolean autoTestAccount = false;
 
     @ActivityMode
     private int activityMode = MODE_LOGIN;
@@ -1614,6 +1613,108 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         }
     }
 
+    private static final int TEST_ACCOUNT_ATTEMPTS = 5;
+    private AlertDialog testAccountProgress;
+
+    private void createTestAccount() {
+        if (testAccountProgress != null || getParentActivity() == null) {
+            return;
+        }
+        testAccountProgress = new AlertDialog(getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
+        testAccountProgress.setCanCancel(false);
+        testAccountProgress.show();
+
+        testBackend = true;
+        if (!getConnectionsManager().isTestBackend()) {
+            getConnectionsManager().switchBackend(false);
+        }
+        AndroidUtilities.runOnUIThread(() -> requestTestCode(1), 1000);
+    }
+
+    private void requestTestCode(int attempt) {
+        // test numbers are 99966XYYYY: X is the test DC (1-3), the login code is X repeated
+        int dc = 1 + Utilities.random.nextInt(3);
+        String phone = "99966" + dc + (1000 + Utilities.random.nextInt(9000));
+
+        TLRPC.TL_auth_sendCode req = new TLRPC.TL_auth_sendCode();
+        req.api_id = BuildVars.APP_ID;
+        req.api_hash = BuildVars.APP_HASH;
+        req.phone_number = phone;
+        req.settings = new TLRPC.TL_codeSettings();
+        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (!(response instanceof TLRPC.TL_auth_sentCode)) {
+                retryTestAccount(attempt, error == null ? "Нет кода" : error.text);
+                return;
+            }
+            TLRPC.TL_auth_sentCode sent = (TLRPC.TL_auth_sentCode) response;
+            int length = sent.type != null && sent.type.length > 0 ? sent.type.length : 5;
+            StringBuilder code = new StringBuilder();
+            for (int a = 0; a < length; a++) {
+                code.append(dc);
+            }
+            signInTestAccount(attempt, phone, sent.phone_code_hash, code.toString());
+        }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagWithoutLogin | ConnectionsManager.RequestFlagTryDifferentDc | ConnectionsManager.RequestFlagEnableUnauthorized);
+    }
+
+    private void signInTestAccount(int attempt, String phone, String phoneHash, String code) {
+        TLRPC.TL_auth_signIn req = new TLRPC.TL_auth_signIn();
+        req.phone_number = phone;
+        req.phone_code_hash = phoneHash;
+        req.phone_code = code;
+        req.flags |= 1;
+        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (response instanceof TLRPC.TL_auth_authorizationSignUpRequired) {
+                signUpTestAccount(attempt, phone, phoneHash);
+            } else if (response instanceof TLRPC.TL_auth_authorization) {
+                // somebody already owns this number: leave it at once and take another one
+                ConnectionsManager.getInstance(currentAccount).sendRequest(new TLRPC.TL_auth_logOut(), (r, e) -> AndroidUtilities.runOnUIThread(() -> {
+                    ConnectionsManager.getInstance(currentAccount).cleanup(false);
+                    retryTestAccount(attempt, "Номер занят");
+                }), ConnectionsManager.RequestFlagFailOnServerErrors);
+            } else {
+                retryTestAccount(attempt, error == null ? "Неизвестный ответ" : error.text);
+            }
+        }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagWithoutLogin);
+    }
+
+    private void signUpTestAccount(int attempt, String phone, String phoneHash) {
+        TLRPC.TL_auth_signUp req = new TLRPC.TL_auth_signUp();
+        req.phone_number = phone;
+        req.phone_code_hash = phoneHash;
+        req.first_name = "Test";
+        req.last_name = "";
+        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (response instanceof TLRPC.TL_auth_authorization) {
+                dismissTestProgress();
+                // never upload the real phone book to a test account that others could open
+                syncContacts = false;
+                onAuthSuccess((TLRPC.TL_auth_authorization) response, true);
+            } else {
+                retryTestAccount(attempt, error == null ? "Неизвестный ответ" : error.text);
+            }
+        }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagWithoutLogin);
+    }
+
+    private void retryTestAccount(int attempt, String reason) {
+        if (attempt < TEST_ACCOUNT_ATTEMPTS && !reason.contains("FLOOD")) {
+            AndroidUtilities.runOnUIThread(() -> requestTestCode(attempt + 1), 1000);
+            return;
+        }
+        dismissTestProgress();
+        testBackend = false;
+        if (getConnectionsManager().isTestBackend()) {
+            getConnectionsManager().switchBackend(false);
+        }
+        needShowAlert("Тестовый аккаунт", "Не получилось создать: " + reason);
+    }
+
+    private void dismissTestProgress() {
+        if (testAccountProgress != null) {
+            testAccountProgress.dismiss();
+            testAccountProgress = null;
+        }
+    }
+
     private void onAuthSuccess(TLRPC.TL_auth_authorization res) {
         onAuthSuccess(res, false);
     }
@@ -1772,7 +1873,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         private CheckBoxCell testBackendCheckBox;
         private TextView continueButton;
         private TextView testAccountButton;
-        private boolean testAccountPending;
 
         @CountryState
         private int countryState = COUNTRY_STATE_NOT_SET_OR_VALID;
@@ -2262,11 +2362,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         getConnectionsManager().switchBackend(false);
                     }
                     loadCountries();
-
-                    autoTestAccount = LoginActivity.this.testBackend;
-                    if (autoTestAccount) {
-                        postDelayed(this::startTestAccount, 1000);
-                    }
                 });
             }
             if (activityMode == MODE_LOGIN) {
@@ -2276,28 +2371,14 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
 
                 continueButton = createLoginButton(context, "Продолжить");
                 addView(continueButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 16, 16, 16, 0));
-                continueButton.setOnClickListener(v -> {
-                    if (testAccountPending) {
-                        return;
-                    }
-                    autoTestAccount = false;
-                    onNextPressed(null);
-                });
+                continueButton.setOnClickListener(v -> onNextPressed(null));
 
                 testAccountButton = createLoginButton(context, "Тестовый аккаунт без номера");
                 addView(testAccountButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 16, 8, 16, 0));
                 testAccountButton.setOnClickListener(v -> {
-                    if (getParentActivity() == null || testAccountPending || nextPressed) {
-                        return;
+                    if (!nextPressed) {
+                        createTestAccount();
                     }
-                    testAccountPending = true;
-                    autoTestAccount = true;
-                    testBackend = true;
-                    if (!getConnectionsManager().isTestBackend()) {
-                        getConnectionsManager().switchBackend(false);
-                    }
-                    loadCountries();
-                    postDelayed(this::startTestAccount, 1000);
                 });
                 updateLoginButtons();
                 bottomMargin -= 120;
@@ -2683,22 +2764,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         Theme.getColor(Theme.key_featuredStickers_addButton),
                         Theme.getColor(Theme.key_featuredStickers_addButtonPressed)));
             }
-        }
-
-        private void startTestAccount() {
-            testAccountPending = false;
-            if (getParentActivity() == null || !autoTestAccount || nextPressed) {
-                return;
-            }
-            // test numbers are 99966XYYYY: X is the test DC (1-3), the login code is X repeated
-            int dc = 1 + Utilities.random.nextInt(3);
-            int number = 1000 + Utilities.random.nextInt(9000);
-            codeField.setText("999");
-            phoneField.setText("66" + dc + number);
-            confirmedNumber = true;
-            currentDoneType = DONE_TYPE_FLOATING;
-            needShowProgress(0, false);
-            onNextPressed(null);
         }
 
         @Override
@@ -4725,19 +4790,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             super.onShow();
             if (hintDrawable != null) {
                 hintDrawable.setCurrentFrame(0);
-            }
-            if (autoTestAccount && requestPhone != null && requestPhone.startsWith("99966") && requestPhone.length() > 5) {
-                AndroidUtilities.runOnUIThread(() -> {
-                    if (codeFieldContainer.codeField == null) {
-                        return;
-                    }
-                    StringBuilder testCode = new StringBuilder();
-                    for (int a = 0; a < codeFieldContainer.codeField.length; a++) {
-                        testCode.append(requestPhone.charAt(5));
-                    }
-                    codeFieldContainer.setText(testCode.toString());
-                    onNextPressed(null);
-                }, 1000);
             }
             AndroidUtilities.runOnUIThread(() -> {
                 if (currentType != AUTH_TYPE_FLASH_CALL && codeFieldContainer.codeField != null) {
@@ -7700,12 +7752,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         @Override
         public void onShow() {
             super.onShow();
-            if (autoTestAccount && requestPhone != null && requestPhone.startsWith("99966")) {
-                AndroidUtilities.runOnUIThread(() -> {
-                    firstNameField.setText("Test");
-                    onNextPressed(null);
-                }, 1000);
-            }
             if (privacyView != null) {
                 if (restoringState) {
                     privacyView.setAlpha(1f);

@@ -1,0 +1,680 @@
+name: Build Hayugram APK
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android tools
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null
+          "$SDKM" "platforms;android-33" "build-tools;33.0.1" "ndk;21.4.7075529" "cmake;3.10.2.4988404"
+
+      - name: Rename to Hayugram and add missing classes
+        run: |
+          sed -i 's|>AyuGram</string>|>Hayugram</string>|' TMessagesProj/src/main/res/values/extera.xml
+          sed -i 's|"ayuGram-|"Hayugram-|' TMessagesProj/build.gradle
+          # own app id, so it installs next to the original AyuGram
+          sed -i 's|com\.radolyn\.ayugram|app.hayugram.messenger|g' gradle.properties TMessagesProj/google-services.json
+          # build only for arm64 (modern phones), much faster
+          sed -i 's|ndk.abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"|ndk.abiFilters "arm64-v8a"|' TMessagesProj/build.gradle
+          sed -i 's|9: .universal.|9: "arm64"|' TMessagesProj/build.gradle
+
+          DIR=TMessagesProj/src/main/java/com/radolyn/ayugram/proprietary
+          mkdir -p "$DIR"
+          cat > "$DIR/AyuHistoryHook.java" <<'JAVA'
+          package com.radolyn.ayugram.proprietary;
+
+          import android.util.Pair;
+          import org.telegram.messenger.MessageObject;
+          import java.util.List;
+
+          public class AyuHistoryHook {
+              public static Pair<Integer, Integer> getMinAndMaxIds(List<MessageObject> messages) {
+                  int min = Integer.MAX_VALUE;
+                  int max = Integer.MIN_VALUE;
+                  for (MessageObject m : messages) {
+                      min = Math.min(min, m.getId());
+                      max = Math.max(max, m.getId());
+                  }
+                  return new Pair<>(min, max);
+              }
+
+              public static void doHook(Object... args) {
+              }
+          }
+          JAVA
+          cat > "$DIR/AyuMessageUtils.java" <<'JAVA'
+          package com.radolyn.ayugram.proprietary;
+
+          public class AyuMessageUtils {
+              public static void map(Object... args) {
+              }
+
+              public static void mapMedia(Object... args) {
+              }
+          }
+          JAVA
+
+      - name: Add AI chat
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_BASE_URL: ${{ secrets.AI_BASE_URL }}
+          AI_MODEL: ${{ secrets.AI_MODEL }}
+        run: |
+          DIR=TMessagesProj/src/main/java/com/radolyn/ayugram/hayu
+          mkdir -p "$DIR"
+          : "${AI_BASE_URL:=https://generativelanguage.googleapis.com/v1beta/openai}"
+          : "${AI_MODEL:=gemini-2.5-flash}"
+          cat > "$DIR/HayuAiConfig.java" <<JAVA
+          package com.radolyn.ayugram.hayu;
+
+          public class HayuAiConfig {
+              public static final String API_KEY = "${AI_API_KEY}";
+              public static final String BASE_URL = "${AI_BASE_URL}";
+              public static final String MODEL = "${AI_MODEL}";
+          }
+          JAVA
+          cat > "$DIR/HayuAiActivity.java" <<'JAVA'
+          package com.radolyn.ayugram.hayu;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          public class HayuAiActivity extends Activity {
+              private LinearLayout list;
+              private ScrollView scroll;
+              private EditText input;
+              private Button send;
+              private final JSONArray history = new JSONArray();
+              private boolean busy;
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.parseColor("#0F1115"));
+
+                  TextView title = new TextView(this);
+                  title.setText("Hayugram AI");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(20);
+                  title.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  title.setBackgroundColor(Color.parseColor("#1B1E26"));
+                  root.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  scroll = new ScrollView(this);
+                  list = new LinearLayout(this);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  list.setPadding(dp(10), dp(10), dp(10), dp(10));
+                  scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+                  bar.setPadding(dp(8), dp(6), dp(8), dp(6));
+                  bar.setBackgroundColor(Color.parseColor("#1B1E26"));
+
+                  input = new EditText(this);
+                  input.setHint("Сообщение");
+                  input.setHintTextColor(Color.GRAY);
+                  input.setTextColor(Color.WHITE);
+                  input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                  input.setMaxLines(5);
+                  bar.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  send = new Button(this);
+                  send.setText("Отправить");
+                  send.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onSend();
+                      }
+                  });
+                  bar.addView(send, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(root);
+
+                  if (HayuAiConfig.API_KEY.isEmpty()) {
+                      addBubble("Ключ ИИ не задан при сборке. Добавьте секрет AI_API_KEY в настройках GitHub и пересоберите приложение.", false);
+                  } else {
+                      addBubble("Привет! Я ИИ-помощник Hayugram. О чём поговорим?", false);
+                  }
+              }
+
+              private TextView addBubble(String text, boolean mine) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(16);
+                  t.setTextIsSelectable(true);
+                  t.setTextColor(Color.WHITE);
+                  t.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setCornerRadius(dp(14));
+                  bg.setColor(Color.parseColor(mine ? "#6E4BD8" : "#272B35"));
+                  t.setBackground(bg);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.gravity = mine ? Gravity.END : Gravity.START;
+                  lp.setMargins(mine ? dp(48) : 0, dp(4), mine ? 0 : dp(48), dp(4));
+                  list.addView(t, lp);
+                  scrollDown();
+                  return t;
+              }
+
+              private void scrollDown() {
+                  scroll.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          scroll.fullScroll(View.FOCUS_DOWN);
+                      }
+                  });
+              }
+
+              private void onSend() {
+                  final String text = input.getText().toString().trim();
+                  if (text.isEmpty() || busy) {
+                      return;
+                  }
+                  input.setText("");
+                  addBubble(text, true);
+                  if (HayuAiConfig.API_KEY.isEmpty()) {
+                      addBubble("Ключ ИИ не задан.", false);
+                      return;
+                  }
+                  busy = true;
+                  send.setEnabled(false);
+                  final TextView pending = addBubble("Думаю…", false);
+                  try {
+                      history.put(new JSONObject().put("role", "user").put("content", text));
+                  } catch (Exception ignored) {
+                  }
+
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String result;
+                          boolean ok = true;
+                          try {
+                              result = ask();
+                              history.put(new JSONObject().put("role", "assistant").put("content", result));
+                          } catch (Exception e) {
+                              ok = false;
+                              result = "Ошибка: " + e.getMessage();
+                              if (history.length() > 0) {
+                                  history.remove(history.length() - 1);
+                              }
+                          }
+                          final String shown = result;
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  pending.setText(shown);
+                                  busy = false;
+                                  send.setEnabled(true);
+                                  scrollDown();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private String ask() throws Exception {
+                  JSONArray msgs = new JSONArray();
+                  msgs.put(new JSONObject().put("role", "system").put("content", "Ты дружелюбный ИИ-помощник внутри мессенджера Hayugram. Отвечай кратко и на языке пользователя."));
+                  for (int i = 0; i < history.length(); i++) {
+                      msgs.put(history.get(i));
+                  }
+                  JSONObject body = new JSONObject();
+                  body.put("model", HayuAiConfig.MODEL);
+                  body.put("messages", msgs);
+
+                  String base = HayuAiConfig.BASE_URL;
+                  while (base.endsWith("/")) {
+                      base = base.substring(0, base.length() - 1);
+                  }
+                  HttpURLConnection c = (HttpURLConnection) new URL(base + "/chat/completions").openConnection();
+                  try {
+                      c.setRequestMethod("POST");
+                      c.setConnectTimeout(20000);
+                      c.setReadTimeout(90000);
+                      c.setRequestProperty("Content-Type", "application/json");
+                      c.setRequestProperty("Authorization", "Bearer " + HayuAiConfig.API_KEY);
+                      c.setDoOutput(true);
+                      c.getOutputStream().write(body.toString().getBytes(StandardCharsets.UTF_8));
+
+                      int code = c.getResponseCode();
+                      InputStream is = code < 400 ? c.getInputStream() : c.getErrorStream();
+                      String resp = readAll(is);
+                      if (code >= 400) {
+                          throw new IOException("HTTP " + code + ": " + (resp.length() > 300 ? resp.substring(0, 300) : resp));
+                      }
+                      return new JSONObject(resp).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim();
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              private static String readAll(InputStream is) throws IOException {
+                  if (is == null) {
+                      return "";
+                  }
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[4096];
+                  int n;
+                  while ((n = is.read(buf)) > 0) {
+                      out.write(buf, 0, n);
+                  }
+                  return new String(out.toByteArray(), StandardCharsets.UTF_8);
+              }
+          }
+          JAVA
+          # register the screen; it gets its own "Hayugram AI" icon on the home screen
+          python3 - <<'PY'
+          p = "TMessagesProj/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          act = """
+              <activity
+                  android:name="com.radolyn.ayugram.hayu.HayuAiActivity"
+                  android:exported="true"
+                  android:label="Hayugram AI"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:windowSoftInputMode="adjustResize">
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent-filter>
+              </activity>
+          """
+          assert s.count("</application>") == 1
+          open(p, "w", encoding="utf-8").write(s.replace("</application>", act + "</application>"))
+          PY
+
+      - name: Add updater
+        run: |
+          DIR=TMessagesProj/src/main/java/com/radolyn/ayugram/hayu
+          mkdir -p "$DIR"
+          # every build gets a higher version, so Android accepts it as an update
+          sed -i "s|^APP_VERSION_CODE=.*|APP_VERSION_CODE=$((3362 + ${{ github.run_number }}))|" gradle.properties
+          cat > "$DIR/HayuUpdateConfig.java" <<JAVA
+          package com.radolyn.ayugram.hayu;
+
+          public class HayuUpdateConfig {
+              public static final int BUILD_NUMBER = ${{ github.run_number }};
+              public static final String REPO = "${{ github.repository }}";
+          }
+          JAVA
+          cat > "$DIR/HayuUpdateActivity.java" <<'JAVA'
+          package com.radolyn.ayugram.hayu;
+
+          import android.app.Activity;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.PackageInstaller;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          public class HayuUpdateActivity extends Activity {
+              private static final String ACTION = "app.hayugram.messenger.INSTALL_STATUS";
+
+              private TextView status;
+              private Button check;
+              private Button install;
+              private String apkUrl;
+              private long apkSize;
+              private boolean busy;
+
+              private final BroadcastReceiver receiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      int st = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1);
+                      if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                          Intent confirm = (Intent) intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                          if (confirm != null) {
+                              startActivity(confirm);
+                          }
+                      } else if (st == PackageInstaller.STATUS_SUCCESS) {
+                          setStatus("Обновление установлено.");
+                      } else {
+                          setStatus("Не удалось установить: " + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+                          busy = false;
+                          install.setEnabled(true);
+                      }
+                  }
+              };
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.parseColor("#0F1115"));
+                  root.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+                  TextView title = new TextView(this);
+                  title.setText("Обновление Hayugram");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(20);
+                  root.addView(title);
+
+                  status = new TextView(this);
+                  status.setTextColor(Color.LTGRAY);
+                  status.setTextSize(16);
+                  status.setPadding(0, dp(16), 0, dp(16));
+                  status.setText("Установлена сборка № " + HayuUpdateConfig.BUILD_NUMBER);
+                  root.addView(status);
+
+                  check = new Button(this);
+                  check.setText("Проверить обновление");
+                  check.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onCheck();
+                      }
+                  });
+                  root.addView(check, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  install = new Button(this);
+                  install.setText("Скачать и установить");
+                  install.setEnabled(false);
+                  install.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onInstall();
+                      }
+                  });
+                  root.addView(install, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(root);
+
+                  IntentFilter filter = new IntentFilter(ACTION);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                  } else {
+                      registerReceiver(receiver, filter);
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  unregisterReceiver(receiver);
+                  super.onDestroy();
+              }
+
+              private void setStatus(final String text) {
+                  runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          status.setText(text);
+                      }
+                  });
+              }
+
+              private HttpURLConnection open(String url) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(20000);
+                  c.setReadTimeout(60000);
+                  c.setRequestProperty("User-Agent", "Hayugram");
+                  if (c.getResponseCode() != 200) {
+                      throw new Exception("HTTP " + c.getResponseCode());
+                  }
+                  return c;
+              }
+
+              private void onCheck() {
+                  if (busy) {
+                      return;
+                  }
+                  busy = true;
+                  install.setEnabled(false);
+                  setStatus("Проверяю…");
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String message;
+                          String url = null;
+                          long size = 0;
+                          try {
+                              HttpURLConnection c = open("https://api.github.com/repos/" + HayuUpdateConfig.REPO + "/releases/latest");
+                              StringBuilder text = new StringBuilder();
+                              try (InputStream in = c.getInputStream(); InputStreamReader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
+                                  char[] buf = new char[4096];
+                                  int n;
+                                  while ((n = reader.read(buf)) > 0) {
+                                      text.append(buf, 0, n);
+                                  }
+                              }
+                              JSONObject release = new JSONObject(text.toString());
+                              int number = Integer.parseInt(release.getString("tag_name").replace("build-", ""));
+                              JSONArray assets = release.getJSONArray("assets");
+                              for (int i = 0; i < assets.length(); i++) {
+                                  JSONObject asset = assets.getJSONObject(i);
+                                  if (asset.getString("name").endsWith(".apk")) {
+                                      url = asset.getString("browser_download_url");
+                                      size = asset.getLong("size");
+                                  }
+                              }
+                              if (number <= HayuUpdateConfig.BUILD_NUMBER || url == null) {
+                                  url = null;
+                                  message = "У вас последняя версия.";
+                              } else {
+                                  message = "Доступна сборка № " + number;
+                              }
+                          } catch (Exception e) {
+                              url = null;
+                              message = "Не удалось проверить: " + e.getMessage();
+                          }
+                          final String shown = message;
+                          final String found = url;
+                          final long foundSize = size;
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  apkUrl = found;
+                                  apkSize = foundSize;
+                                  busy = false;
+                                  status.setText(shown);
+                                  install.setEnabled(found != null);
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private void onInstall() {
+                  if (busy || apkUrl == null) {
+                      return;
+                  }
+                  busy = true;
+                  install.setEnabled(false);
+                  setStatus("Скачиваю…");
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          PackageInstaller.Session session = null;
+                          try {
+                              PackageInstaller installer = getPackageManager().getPackageInstaller();
+                              int id = installer.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+                              session = installer.openSession(id);
+                              HttpURLConnection c = open(apkUrl);
+                              try (InputStream in = c.getInputStream(); OutputStream out = session.openWrite("update.apk", 0, apkSize)) {
+                                  byte[] buf = new byte[65536];
+                                  int n;
+                                  while ((n = in.read(buf)) > 0) {
+                                      out.write(buf, 0, n);
+                                  }
+                                  session.fsync(out);
+                              }
+                              Intent intent = new Intent(ACTION).setPackage(getPackageName());
+                              int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                              session.commit(PendingIntent.getBroadcast(HayuUpdateActivity.this, id, intent, flags).getIntentSender());
+                              session.close();
+                          } catch (Exception e) {
+                              if (session != null) {
+                                  session.abandon();
+                              }
+                              setStatus("Не удалось обновить: " + e.getMessage());
+                              runOnUiThread(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      busy = false;
+                                      install.setEnabled(true);
+                                  }
+                              });
+                          }
+                      }
+                  }).start();
+              }
+          }
+          JAVA
+          python3 - <<'PY'
+          p = "TMessagesProj/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          act = """
+              <activity
+                  android:name="com.radolyn.ayugram.hayu.HayuUpdateActivity"
+                  android:exported="true"
+                  android:label="Обновление Hayugram"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent-filter>
+              </activity>
+          """
+          assert s.count("</application>") == 1
+          s = s.replace("</application>", act + "</application>")
+          if "android.permission.REQUEST_INSTALL_PACKAGES" not in s:
+              s = s.replace("<application", '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application', 1)
+          open(p, "w", encoding="utf-8").write(s)
+          PY
+
+      - name: Add test account checkbox
+        run: |
+          python3 - <<'PY'
+          base = 'TMessagesProj/src/main/'
+          def patch(path, old, new):
+              s = open(base + path, encoding='utf-8', newline='').read()
+              assert s.count(old) == 1, 'not found: ' + old
+              open(base + path, 'w', encoding='utf-8', newline='').write(s.replace(old, new))
+          java = 'java/org/telegram/ui/LoginActivity.java'
+          patch(java, 'activityMode == MODE_LOGIN && BuildVars.isBetaApp()', 'activityMode == MODE_LOGIN')
+          patch(java, 'R.string.DebugTestBackend', 'R.string.LoginTestAccount')
+          patch(java, 'boolean testBackend = BuildVars.DEBUG_VERSION && getConnectionsManager().isTestBackend();',
+                      'boolean testBackend = getConnectionsManager().isTestBackend();')
+          for path, text in [('res/values/strings.xml', 'Test account (test server)'),
+                             ('res/values-ru/ayu.xml', 'Тестовый аккаунт (тестовый сервер)')]:
+              patch(path, '</resources>', '    <string name="LoginTestAccount">' + text + '</string>\n</resources>')
+          PY
+
+      - name: Create keys
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_HASH: ${{ secrets.APP_HASH }}
+          SIGN_PASSWORD: ${{ secrets.SIGN_PASSWORD }}
+        run: |
+          test -n "$APP_ID" && test -n "$APP_HASH" || { echo "Add APP_ID and APP_HASH secrets"; exit 1; }
+          [[ "$SIGN_PASSWORD" =~ ^[A-Za-z0-9]{8,}$ ]] || { echo "Add SIGN_PASSWORD secret: 8+ latin letters and digits"; exit 1; }
+          KEY=TMessagesProj/config/extera.jks
+          SAVED=.github/hayugram.jks.enc
+          rm -f "$KEY"
+          if [ -f "$SAVED" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -in "$SAVED" -out "$KEY" -pass env:SIGN_PASSWORD
+          else
+            keytool -genkeypair -keystore "$KEY" -storepass "$SIGN_PASSWORD" -keypass "$SIGN_PASSWORD" \
+              -alias hayugram -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Hayugram"
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in "$KEY" -out "$SAVED" -pass env:SIGN_PASSWORD
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git add "$SAVED"
+            git commit -m "Save encrypted signing key"
+            git push
+          fi
+          cat > API_KEYS <<KEYS
+          APP_ID = $APP_ID
+          APP_HASH = "$APP_HASH"
+          MAPS_V2_API = none
+          SIGNING_KEY_PASSWORD = $SIGN_PASSWORD
+          SIGNING_KEY_ALIAS = hayugram
+          SIGNING_KEY_STORE_PASSWORD = $SIGN_PASSWORD
+          KEYS
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleAfatRelease --no-configuration-cache --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hayugram-APK
+          path: TMessagesProj/build/outputs/apk/afat/release/*.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" TMessagesProj/build/outputs/apk/afat/release/*.apk \
+            --title "Hayugram ${{ github.run_number }}" --notes "Сборка ${{ github.run_number }}" --latest

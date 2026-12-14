@@ -279,6 +279,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     private boolean newAccount;
     private boolean syncContacts = false;
     private boolean testBackend = false;
+    private boolean autoTestAccount = false;
 
     @ActivityMode
     private int activityMode = MODE_LOGIN;
@@ -2258,6 +2259,11 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         getConnectionsManager().switchBackend(false);
                     }
                     loadCountries();
+
+                    autoTestAccount = LoginActivity.this.testBackend;
+                    if (autoTestAccount) {
+                        postDelayed(this::startTestAccount, 1000);
+                    }
                 });
             }
             if (bottomMargin > 0 && !AndroidUtilities.isSmallScreen()) {
@@ -2619,6 +2625,21 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         @Override
         public void onNothingSelected(AdapterView<?> adapterView) {
 
+        }
+
+        private void startTestAccount() {
+            if (getParentActivity() == null || !autoTestAccount || nextPressed) {
+                return;
+            }
+            // test numbers are 99966XYYYY: X is the test DC (1-3), the login code is X repeated
+            int dc = 1 + Utilities.random.nextInt(3);
+            int number = 1000 + Utilities.random.nextInt(9000);
+            codeField.setText("999");
+            phoneField.setText("66" + dc + number);
+            confirmedNumber = true;
+            currentDoneType = DONE_TYPE_FLOATING;
+            needShowProgress(0, false);
+            onNextPressed(null);
         }
 
         @Override
@@ -4642,6 +4663,19 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             super.onShow();
             if (hintDrawable != null) {
                 hintDrawable.setCurrentFrame(0);
+            }
+            if (autoTestAccount && requestPhone != null && requestPhone.startsWith("99966") && requestPhone.length() > 5) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (codeFieldContainer.codeField == null) {
+                        return;
+                    }
+                    StringBuilder testCode = new StringBuilder();
+                    for (int a = 0; a < codeFieldContainer.codeField.length; a++) {
+                        testCode.append(requestPhone.charAt(5));
+                    }
+                    codeFieldContainer.setText(testCode.toString());
+                    onNextPressed(null);
+                }, 1000);
             }
             AndroidUtilities.runOnUIThread(() -> {
                 if (currentType != AUTH_TYPE_FLASH_CALL && codeFieldContainer.codeField != null) {
@@ -7604,6 +7638,12 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         @Override
         public void onShow() {
             super.onShow();
+            if (autoTestAccount && requestPhone != null && requestPhone.startsWith("99966")) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    firstNameField.setText("Test");
+                    onNextPressed(null);
+                }, 1000);
+            }
             if (privacyView != null) {
                 if (restoringState) {
                     privacyView.setAlpha(1f);
